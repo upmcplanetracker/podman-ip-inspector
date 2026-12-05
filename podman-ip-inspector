@@ -13,8 +13,8 @@ Options:
   -n, --network NAME      Show only the specified network
   -c, --container NAME    Show only the specified container
   -m, --map               Show an ASCII tree of networks and containers
-  -u, --usage             Show IPv4 usage summary (used/total) per network
-  -d, --driver            Show network driver column (e.g. bridge, pasta)
+  -u, --usage             Show IPv4 usage summary (used/assignable) per network
+  -d, --driver            Show network driver column (bridge, macvlan, ipvlan)
   -g, --gateway           Show gateway column
       --dns               Show DNS-enabled flag column
       --internal          Show internal-only flag column
@@ -28,18 +28,26 @@ If no options are given, show a detailed table.
 Extra columns (driver/gateway/dns/internal/mac) are off by default; opt in with
 their flags individually, or use -a/--all-extra for all of them at once.
 
+Colors are used when stdout is a terminal, unless NO_COLOR is set or TERM=dumb.
+Containers using pasta/slirp4netns (the rootless default) are not attached to a
+podman network and therefore are not listed.
+
 Examples:
-  $0                      # Full table (with colors if terminal)
-  $0 -n adsb.network      # Table for that network
+  $0                      # Full table
   $0 -c plex              # Find which network(s) plex is on
-  $0 -m                   # Tree view with colors
-  $0 -u --no-color        # Table + usage summary (no colors)
-  $0 -m -u                # Tree + usage summary (with colors)
-  $0 -d -g                # Table with driver and gateway columns
+  $0 -m -u                # Tree + usage summary
   $0 -a                   # Table with all extra columns
-  $0 -h                   # This help
 EOF
-    exit 0
+    exit "${1:-0}"
+}
+
+# Fetch the value for an option that requires one, or fail cleanly.
+# Usage: require_arg "$opt" "${2-}"
+require_arg() {
+    if [[ -z "${2-}" || "$2" == -* ]]; then
+        echo "ERROR: $1 requires a value" >&2
+        exit 1
+    fi
 }
 
 # ---------- Parse arguments ----------
@@ -56,8 +64,8 @@ show_mac=false
 while [[ $# -gt 0 ]]; do
     case $1 in
         -h|--help) usage ;;
-        -n|--network) network_filter="$2"; shift 2 ;;
-        -c|--container) container_filter="$2"; shift 2 ;;
+        -n|--network) require_arg "$1" "${2-}"; network_filter="$2"; shift 2 ;;
+        -c|--container) require_arg "$1" "${2-}"; container_filter="$2"; shift 2 ;;
         -m|--map) tree_mode=true; shift ;;
         -u|--usage) usage_mode=true; shift ;;
         -d|--driver) show_driver=true; shift ;;
@@ -75,7 +83,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --color) color_mode="always"; shift ;;
         --no-color) color_mode="never"; shift ;;
-        *) echo "Unknown option: $1" >&2; usage ;;
+        *) echo "Unknown option: $1" >&2; usage 1 >&2 ;;
     esac
 done
 
@@ -88,12 +96,16 @@ if ! command -v jq &>/dev/null; then
     echo "ERROR: jq is not installed or not in PATH" >&2
     exit 1
 fi
+if [[ "$tree_mode" == false ]] && ! command -v column &>/dev/null; then
+    echo "ERROR: column is not installed (Debian/Ubuntu: bsdextrautils, Fedora: util-linux)" >&2
+    exit 1
+fi
 
 # ---------- Determine if colors should be used ----------
 use_color=false
 if [[ "$color_mode" == "always" ]]; then
     use_color=true
-elif [[ "$color_mode" == "auto" && -t 1 ]]; then
+elif [[ "$color_mode" == "auto" && -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
     use_color=true
 fi
 
@@ -121,17 +133,21 @@ colorize_output() {
         s/\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/$magenta$1$reset/g;
 
         # IPv6 (basic pattern)
-        s/\b([0-9a-fA-F:]+:[0-9a-fA-F:]*[0-9a-fA-F]+)\b/$cyan$1$reset/g;
+        # (skip MAC addresses, which share the hex:hex shape)
+        s{\b([0-9a-fA-F:]+:[0-9a-fA-F:]*[0-9a-fA-F]+)\b}{
+            my $m = $1;
+            $m =~ /^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/ ? $m : "$cyan$m$reset"
+        }ge;
 
         # Tree mode: network name (line starting with "📡 ")
-        s/^📡  \K([^(\[]+)/$yellow$1$reset/;
+        s/^📡  \K([^ (\[]+)/$yellow$1$reset/;
 
         # Tree mode: container name (lines with ├── or └──)
         s/^(   (?:├──|└──) )([^ (]+)/$1$green$2$reset/;
 
         # Table mode: color the first field (network name)
-        # Only if line does NOT start with "NETWORK", "------------", or whitespace (tree lines)
-        if (!/^(NETWORK|---|\s)/) {
+        # Skip header, separator, and tree lines
+        if (!/^(NETWORK|---|\s|📡)/) {
             s/^(\S+)/$yellow$1$reset/;
         }
 EOPERL
@@ -139,12 +155,31 @@ EOPERL
 }
 
 # ---------- Get networks & inspect data ----------
-networks=$(podman network ls -q)
-if [[ -z "$networks" ]]; then
+mapfile -t networks < <(podman network ls -q)
+if [[ ${#networks[@]} -eq 0 ]]; then
     echo "No podman networks found." >&2
     exit 0
 fi
-inspect_json=$(podman network inspect $networks)
+inspect_json=$(podman network inspect "${networks[@]}")
+
+# ---------- Shared jq helpers ----------
+# In `podman network inspect`, .containers[].interfaces only holds the
+# interface(s) for *that* network, but the key is whatever name the container
+# gave it (eth0 on its first network, eth1 on its second, ...), so read all of
+# them rather than assuming eth0.
+# shellcheck disable=SC2016  # jq program, not shell expansions
+JQ_HELPERS='
+  def container_ipnets($c):
+    [$c.interfaces // {} | .[] | .subnets[]?.ipnet? // empty];
+
+  def container_ips($c):
+    container_ipnets($c) | map(split("/")[0]) | unique | join(", ");
+
+  def container_macs($c):
+    [$c.interfaces // {} | .[] | .mac_address? // empty] | unique | join(", ");
+
+  def is_ipv4: test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+(/|$)");
+'
 
 # ---------- Function: build the table header ----------
 build_table_header() {
@@ -179,18 +214,7 @@ print_table() {
           --argjson showGateway "$show_gateway" \
           --argjson showDns "$show_dns" \
           --argjson showInternal "$show_internal" \
-          --argjson showMac "$show_mac" '
-          def container_ips($c):
-            [$c.interfaces?.eth0?.subnets[]?.ipnet? // empty] |
-            map(split("/")[0]) |
-            unique |
-            join(", ");
-
-          def container_macs($c):
-            [$c.interfaces?.eth0?.mac_address? // empty] |
-            unique |
-            join(", ");
-
+          --argjson showMac "$show_mac" "$JQ_HELPERS"'
           def yesno($b): if $b then "yes" else "no" end;
 
           .[] |
@@ -246,18 +270,7 @@ print_tree() {
       --argjson showGateway "$show_gateway" \
       --argjson showDns "$show_dns" \
       --argjson showInternal "$show_internal" \
-      --argjson showMac "$show_mac" '
-      def container_ips($c):
-        [$c.interfaces?.eth0?.subnets[]?.ipnet? // empty] |
-        map(split("/")[0]) |
-        unique |
-        join(", ");
-
-      def container_macs($c):
-        [$c.interfaces?.eth0?.mac_address? // empty] |
-        unique |
-        join(", ");
-
+      --argjson showMac "$show_mac" "$JQ_HELPERS"'
       .[] |
       select($net == "" or .name == $net) |
       .name as $net_name |
@@ -294,9 +307,9 @@ print_tree() {
 # ---------- Function: compute IPv4 usage summary ----------
 print_usage_summary() {
     echo
-    echo "IPv4 Usage Summary (used / total available):"
-    echo "---------------------------------------------"
-    echo "$inspect_json" | jq -r --arg net "$network_filter" --arg cont "$container_filter" '
+    echo "IPv4 Usage Summary (used / assignable):"
+    echo "---------------------------------------"
+    echo "$inspect_json" | jq -r --arg net "$network_filter" --arg cont "$container_filter" "$JQ_HELPERS"'
       def pow2($exp):
         reduce range(0; $exp) as $i (1; . * 2);
 
@@ -304,11 +317,13 @@ print_usage_summary() {
       select($net == "" or .name == $net) |
       .name as $net_name |
       if ($cont != "" and ([.containers[]? | select((.name // "") == $cont)] | length) == 0) then empty else
-        ( .subnets // [] | map(select(.subnet | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/"))) | .[0] | .subnet // "" ) as $ipv4_subnet |
+        ( .subnets // [] | map(select(.subnet | is_ipv4)) | .[0] ) as $v4 |
+        ( $v4.subnet // "" ) as $ipv4_subnet |
         if $ipv4_subnet != "" then
           ($ipv4_subnet | split("/") | .[1] | tonumber) as $prefix |
-          (pow2(32 - $prefix) - 2) as $total |
-          ( [.containers[]? | .interfaces?.eth0?.subnets[]?.ipnet? // empty | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/"))] | length ) as $used |
+          # minus network + broadcast, minus the gateway if one is set
+          ([pow2(32 - $prefix) - 2 - (if $v4.gateway then 1 else 0 end), 0] | max) as $total |
+          ( [.containers[]? as $c | container_ipnets($c)[] | select(is_ipv4)] | length ) as $used |
           "\($net_name): \($ipv4_subnet)   Used: \($used)/\($total)   Free: \($total - $used)"
         else
           "\($net_name): No IPv4 subnet found"
@@ -373,8 +388,9 @@ else
         exit 0
     fi
     echo "$table_output" | colorize_output
-    data_lines=$(( line_count - 2 ))
-    total_networks=$(echo "$networks" | wc -l)
+    # Count container rows only, not empty-network placeholder rows
+    data_lines=$(tail -n +3 <<<"$table_output" | grep -vc '(No containers attached)' || true)
+    total_networks=${#networks[@]}
     echo
     echo "Displayed: $data_lines container entries (from $total_networks total networks)"
 fi
