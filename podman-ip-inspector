@@ -29,8 +29,13 @@ Extra columns (driver/gateway/dns/internal/mac) are off by default; opt in with
 their flags individually, or use -a/--all-extra for all of them at once.
 
 Colors are used when stdout is a terminal, unless NO_COLOR is set or TERM=dumb.
-Containers using pasta/slirp4netns (the rootless default) are not attached to a
-podman network and therefore are not listed.
+Only running containers attached to a podman network are listed; stopped
+containers and those using pasta/slirp4netns/host networking are not.
+
+Exit status:
+  0  success
+  1  error (podman query failed, bad option, missing dependency)
+  2  -n/-c filter matched nothing
 
 Examples:
   $0                      # Full table
@@ -154,13 +159,67 @@ EOPERL
 )"
 }
 
+# ---------- Exit codes ----------
+readonly EXIT_ERROR=1     # podman/query failure, bad usage, missing dependency
+readonly EXIT_NO_MATCH=2  # -n / -c filter matched nothing
+
+# Print a "nothing matched" diagnostic to stderr and exit with EXIT_NO_MATCH.
+# Usage: no_match "message"
+no_match() {
+    echo "$1" >&2
+    echo "Filter(s) applied: network='$network_filter', container='$container_filter'" >&2
+    exit "$EXIT_NO_MATCH"
+}
+
 # ---------- Get networks & inspect data ----------
-mapfile -t networks < <(podman network ls -q)
+# `podman network ls` and `podman network inspect` are two separate calls, so a
+# network removed in between (quadlet/compose restart, `podman network rm`)
+# makes inspect exit non-zero. Retry the pair a few times to get a consistent
+# snapshot; podman's own error is shown only if the final attempt fails.
+# Sets globals: networks (array), inspect_json (JSON array string).
+readonly SNAPSHOT_ATTEMPTS=3
+load_snapshot() {
+    local attempt ls_out err_dest=/dev/null
+    for ((attempt = 1; attempt <= SNAPSHOT_ATTEMPTS; attempt++)); do
+        (( attempt == SNAPSHOT_ATTEMPTS )) && err_dest=/dev/stderr
+        # Capture via $() (not `< <(...)`) so a podman failure isn't mistaken
+        # for "no networks".
+        if ! ls_out=$(podman network ls -q 2>"$err_dest"); then
+            sleep 0.5
+            continue
+        fi
+        networks=()
+        [[ -n "$ls_out" ]] && mapfile -t networks <<<"$ls_out"
+        if [[ ${#networks[@]} -eq 0 ]]; then
+            inspect_json='[]'
+            return 0
+        fi
+        if inspect_json=$(podman network inspect -- "${networks[@]}" 2>"$err_dest"); then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+if ! load_snapshot; then
+    echo "ERROR: failed to query podman networks after $SNAPSHOT_ATTEMPTS attempts (see podman error above)" >&2
+    exit "$EXIT_ERROR"
+fi
+if ! jq -e 'type == "array" and all(.[]; type == "object" and has("name"))' \
+        >/dev/null 2>&1 <<<"$inspect_json"; then
+    echo "ERROR: 'podman network inspect' returned unexpected output (expected a JSON array of networks)" >&2
+    exit "$EXIT_ERROR"
+fi
 if [[ ${#networks[@]} -eq 0 ]]; then
+    [[ -n "$network_filter" || -n "$container_filter" ]] && no_match "No podman networks found."
     echo "No podman networks found." >&2
     exit 0
 fi
-inspect_json=$(podman network inspect "${networks[@]}")
+if [[ -n "$network_filter" ]] && \
+   ! jq -e --arg net "$network_filter" 'any(.[]; .name == $net)' >/dev/null <<<"$inspect_json"; then
+    no_match "ERROR: network '$network_filter' not found."
+fi
 
 # ---------- Shared jq helpers ----------
 # In `podman network inspect`, .containers[].interfaces only holds the
@@ -178,7 +237,10 @@ JQ_HELPERS='
   def container_macs($c):
     [$c.interfaces // {} | .[] | .mac_address? // empty] | unique | join(", ");
 
-  def is_ipv4: test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+(/|$)");
+  def is_ipv4: (. // "") | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+(/|$)");
+
+  # Subnet CIDR strings, skipping malformed entries with no .subnet.
+  def subnet_list: [.subnets // [] | .[] | .subnet // empty];
 '
 
 # ---------- Function: build the table header ----------
@@ -223,7 +285,7 @@ print_table() {
           (.driver // "unknown") as $driver |
           (.dns_enabled // false) as $dns |
           (.internal // false) as $internal |
-          (.subnets // [] | map(.subnet) | join(", ")) as $subs |
+          (subnet_list | join(", ")) as $subs |
           (.subnets // [] | map(.gateway // "-") | join(", ")) as $gws |
           if (.containers // {} | length) > 0 then
             .containers | to_entries[] |
@@ -277,7 +339,7 @@ print_tree() {
       (.driver // "unknown") as $driver |
       (.dns_enabled // false) as $dns |
       (.internal // false) as $internal |
-      (.subnets // [] | map(.subnet) | join(", ")) as $subs |
+      (subnet_list | join(", ")) as $subs |
       (.subnets // [] | map(.gateway // "-") | join(", ")) as $gws |
       ([.containers[]? | select($cont == "" or (.name // "") == $cont)] | length) as $match_count |
       if ($cont != "" and $match_count == 0) then empty else
@@ -313,20 +375,48 @@ print_usage_summary() {
       def pow2($exp):
         reduce range(0; $exp) as $i (1; . * 2);
 
+      # Dotted-quad -> integer; null if not a valid IPv4 address.
+      def ip2int:
+        (split(".") | map(tonumber? // -1)) as $o |
+        if ($o | length) == 4 and all($o[]; . >= 0 and . <= 255)
+        then $o[0] * 16777216 + $o[1] * 65536 + $o[2] * 256 + $o[3]
+        else null end;
+
+      # {base, size} for an IPv4 CIDR; null if malformed.
+      def cidr_range:
+        split("/") as $p |
+        ($p[0] | ip2int) as $ip |
+        (($p[1] // "") | tonumber? // null) as $prefix |
+        if $ip == null or $prefix == null or $prefix < 0 or $prefix > 32 then null
+        else pow2(32 - $prefix) as $size
+             | {base: (($ip / $size | floor) * $size), size: $size, prefix: $prefix}
+        end;
+
       .[] |
       select($net == "" or .name == $net) |
       .name as $net_name |
       if ($cont != "" and ([.containers[]? | select((.name // "") == $cont)] | length) == 0) then empty else
-        ( .subnets // [] | map(select(.subnet | is_ipv4)) | .[0] ) as $v4 |
-        ( $v4.subnet // "" ) as $ipv4_subnet |
-        if $ipv4_subnet != "" then
-          ($ipv4_subnet | split("/") | .[1] | tonumber) as $prefix |
-          # minus network + broadcast, minus the gateway if one is set
-          ([pow2(32 - $prefix) - 2 - (if $v4.gateway then 1 else 0 end), 0] | max) as $total |
-          ( [.containers[]? as $c | container_ipnets($c)[] | select(is_ipv4)] | length ) as $used |
-          "\($net_name): \($ipv4_subnet)   Used: \($used)/\($total)   Free: \($total - $used)"
-        else
+        # Every container IPv4 address on this network, as integers.
+        [.containers[]? as $c | container_ipnets($c)[] | select(is_ipv4)
+          | split("/")[0] | ip2int | select(. != null)] as $addrs |
+        [.subnets // [] | .[] | select(.subnet | is_ipv4)] as $v4s |
+        if ($v4s | length) == 0 then
           "\($net_name): No IPv4 subnet found"
+        else
+          # One line per IPv4 subnet; only addresses inside that subnet count.
+          $v4s[] |
+          .subnet as $cidr |
+          ($cidr | cidr_range) as $r |
+          if $r == null then
+            "\($net_name): \($cidr)   (unparseable subnet)"
+          else
+            # /31 and /32 (RFC 3021) have no network/broadcast addresses.
+            ((if $r.prefix >= 31 then $r.size else $r.size - 2 end)
+              - (if .gateway then 1 else 0 end)) as $raw_total |
+            ([$raw_total, 0] | max) as $total |
+            ([$addrs[] | select(. >= $r.base and . < $r.base + $r.size)] | unique | length) as $used |
+            "\($net_name): \($cidr)   Used: \($used)/\($total)   Free: \([$total - $used, 0] | max)"
+          end
         end
       end
     ' | sort
@@ -338,12 +428,13 @@ check_duplicate_subnets() {
     duplicates=$(echo "$inspect_json" | jq -r '
       .[] |
       .name as $net |
-      (.subnets // [] | .[].subnet) as $sub |
+      (.subnets // [] | .[] | .subnet // empty) as $sub |
       "\($sub)|\($net)"
-    ' | sort | awk -F'|' '
+    ' | sort -u | awk -F'|' '
       {
         key=$1; net=$2
-        if (!seen[key]) { seen[key]=net; count[key]=1; }
+        # Test membership with `in`: a network named "0" is falsy in awk.
+        if (!(key in count)) { seen[key]=net; count[key]=1; }
         else { seen[key]=seen[key]","net; count[key]++; }
       }
       END {
@@ -365,27 +456,42 @@ check_duplicate_subnets() {
     fi
 }
 
+# ---------- Function: explain why a -c filter matched nothing ----------
+# `podman network inspect` only reports *running* containers attached to a
+# podman network, so a container that is stopped, mid-restart, or using
+# pasta/slirp4netns/host networking is absent even though it exists.
+# Prints a one-line hint to stderr; never fails.
+explain_container_miss() {
+    local info
+    [[ -z "$container_filter" ]] && return 0
+    if ! podman container exists "$container_filter" 2>/dev/null; then
+        echo "Hint: no container named '$container_filter' exists." >&2
+        return 0
+    fi
+    info=$(podman container inspect --format '{{.State.Status}} {{.HostConfig.NetworkMode}}' \
+        "$container_filter" 2>/dev/null) || info="unknown unknown"
+    echo "Hint: container '$container_filter' exists (state: ${info%% *}, network mode: ${info#* })" \
+         "but is not a running container on a matching podman network." >&2
+}
+
 # ---------- Main output ----------
 if [[ "$tree_mode" == true ]]; then
+    tree_output=$(print_tree)
+    if [[ -z "$tree_output" ]]; then
+        explain_container_miss
+        no_match "No matching entries found."
+    fi
     if [[ -n "$network_filter" || -n "$container_filter" ]]; then
         echo "Filter(s) applied: network='$network_filter', container='$container_filter'"
         echo
-    fi
-    tree_output=$(print_tree)
-    if [[ -z "$tree_output" ]]; then
-        echo "No matching entries found."
-        exit 0
     fi
     echo "$tree_output" | colorize_output
 else
     table_output=$(print_table)
     line_count=$(echo "$table_output" | wc -l)
     if [[ $line_count -le 2 ]]; then
-        echo "No matching entries found."
-        if [[ -n "$network_filter" || -n "$container_filter" ]]; then
-            echo "Filter(s) applied: network='$network_filter', container='$container_filter'"
-        fi
-        exit 0
+        explain_container_miss
+        no_match "No matching entries found."
     fi
     echo "$table_output" | colorize_output
     # Count container rows only, not empty-network placeholder rows
