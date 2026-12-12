@@ -65,3 +65,7 @@ Exit status: `0` success, `1` error (podman query failed, bad option, missing de
 - **Usage summary** counts IPv4 only, one line per IPv4 subnet; only addresses inside that subnet count. "Assignable" excludes the network, broadcast (except `/31` and `/32`), and gateway addresses.
 - **Duplicate subnet warning** only catches exact matches, not overlapping ranges (e.g. a `/16` that contains a `/24`).
 - **Color** is on when output is a terminal, unless `NO_COLOR` is set or `TERM=dumb`.
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository.
