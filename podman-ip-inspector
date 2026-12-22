@@ -32,10 +32,15 @@ Colors are used when stdout is a terminal, unless NO_COLOR is set or TERM=dumb.
 Only running containers attached to a podman network are listed; stopped
 containers and those using pasta/slirp4netns/host networking are not.
 
+Environment:
+  PODMAN_IP_INSPECTOR_TIMEOUT  Seconds allowed per podman call (default 30)
+
 Exit status:
   0  success
-  1  error (podman query failed, bad option, missing dependency)
+  1  error (podman query failed or timed out, bad option, missing dependency)
   2  -n/-c filter matched nothing
+  3  incomplete: a running container was missing from podman's network data
+     (usually mid-restart; named on stderr) - re-run
 
 Examples:
   $0                      # Full table
@@ -101,10 +106,27 @@ if ! command -v jq &>/dev/null; then
     echo "ERROR: jq is not installed or not in PATH" >&2
     exit 1
 fi
+if ! command -v timeout &>/dev/null; then
+    echo "ERROR: timeout (coreutils) is not installed or not in PATH" >&2
+    exit 1
+fi
 if [[ "$tree_mode" == false ]] && ! command -v column &>/dev/null; then
     echo "ERROR: column is not installed (Debian/Ubuntu: bsdextrautils, Fedora: util-linux)" >&2
     exit 1
 fi
+
+# An invalid value would make `timeout` reject every call, and 0 disables it.
+readonly PODMAN_TIMEOUT="${PODMAN_IP_INSPECTOR_TIMEOUT:-30}"
+if ! [[ "$PODMAN_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: PODMAN_IP_INSPECTOR_TIMEOUT must be a positive whole number of seconds (got '$PODMAN_TIMEOUT')" >&2
+    exit 1
+fi
+
+# Run podman with a time limit, so a wedged storage or container lock cannot
+# hang the script. --foreground keeps Ctrl-C working.
+pm() {
+    timeout --foreground --kill-after=5 "$PODMAN_TIMEOUT" podman "$@" </dev/null
+}
 
 # ---------- Determine if colors should be used ----------
 use_color=false
@@ -162,6 +184,13 @@ EOPERL
 # ---------- Exit codes ----------
 readonly EXIT_ERROR=1     # podman/query failure, bad usage, missing dependency
 readonly EXIT_NO_MATCH=2  # -n / -c filter matched nothing
+readonly EXIT_INCOMPLETE=3  # a running container was missing from the snapshot
+
+# Print an error to stderr and exit with EXIT_ERROR.
+die() {
+    echo "ERROR: $1" >&2
+    exit "$EXIT_ERROR"
+}
 
 # Print a "nothing matched" diagnostic to stderr and exit with EXIT_NO_MATCH.
 # Usage: no_match "message"
@@ -172,44 +201,95 @@ no_match() {
 }
 
 # ---------- Get networks & inspect data ----------
-# `podman network ls` and `podman network inspect` are two separate calls, so a
-# network removed in between (quadlet/compose restart, `podman network rm`)
-# makes inspect exit non-zero. Retry the pair a few times to get a consistent
-# snapshot; podman's own error is shown only if the final attempt fails.
-# Sets globals: networks (array), inspect_json (JSON array string).
+# The listing takes three podman calls (`network ls`, `network inspect`, `ps`),
+# so a network or container that changes in between (quadlet/compose restart,
+# `podman network rm`) gives an error or an inconsistent picture. Retry the set
+# a few times; podman's own error is shown only if the final attempt fails.
+# Sets globals: networks (array), inspect_json (JSON array string), and
+# missing_containers ("NAME on NETWORK" lines podman reports as running but
+# that are absent from the network data).
 readonly SNAPSHOT_ATTEMPTS=3
-load_snapshot() {
-    local attempt ls_out err_dest=/dev/null
-    for ((attempt = 1; attempt <= SNAPSHOT_ATTEMPTS; attempt++)); do
-        (( attempt == SNAPSHOT_ATTEMPTS )) && err_dest=/dev/stderr
-        # Capture via $() (not `< <(...)`) so a podman failure isn't mistaken
-        # for "no networks".
-        if ! ls_out=$(podman network ls -q 2>"$err_dest"); then
-            sleep 0.5
-            continue
-        fi
-        networks=()
-        [[ -n "$ls_out" ]] && mapfile -t networks <<<"$ls_out"
-        if [[ ${#networks[@]} -eq 0 ]]; then
-            inspect_json='[]'
-            return 0
-        fi
-        if inspect_json=$(podman network inspect -- "${networks[@]}" 2>"$err_dest"); then
-            return 0
-        fi
-        sleep 0.5
-    done
-    return 1
+
+# Podman call within load_snapshot: hides stderr except on the last attempt.
+# (Not `2>/dev/stderr`: reopening that path truncates a log file and fails
+# when stderr is a socket, as under systemd.)
+snapshot_pm() {
+    if (( attempt == SNAPSHOT_ATTEMPTS )); then
+        pm "$@"
+    else
+        pm "$@" 2>/dev/null
+    fi
 }
 
+# Reject anything the report could misread. Podman < 5 has no "containers" key
+# at all, which would otherwise look like "nothing attached" everywhere.
+check_schema() {
+    printf '%s\n' "$inspect_json" | jq -es --argjson n "${#networks[@]}" '
+        length == 1 and (.[0] | type == "array" and length == $n and all(.[];
+            type == "object" and (.name | type == "string")
+            and (.subnets // [] | type == "array")
+            and all(.subnets // [] | .[]; type == "object" and (.subnet // "" | type == "string"))
+            and (.containers // {} | type == "object")))' \
+        >/dev/null 2>&1 \
+        || die "'podman network inspect' returned unexpected output (expected a JSON array of ${#networks[@]} networks)"
+    printf '%s\n' "$inspect_json" | jq -e 'all(.[]; has("containers"))' >/dev/null \
+        || die "this podman does not report containers in 'podman network inspect'; podman 5.0 or newer is required"
+}
+
+# Print "NAME on NETWORK" for running containers (from `podman ps`, $1) that
+# are missing from the network data, within the -n/-c filters.
+find_missing_containers() {
+    { printf '%s\n' "$1" | jq -Rs .; printf '%s\n' "$inspect_json"; } | jq -rs \
+        --arg net "$network_filter" --arg cont "$container_filter" '
+        .[1] as $nets |
+        .[0] | split("\n")[] | select(. != "") | split("|") |
+        .[0] as $id | .[1] as $name | (.[2] // "") as $on |
+        select($cont == "" or $name == $cont) |
+        $on | split(",")[] | select(. != "" and ($net == "" or . == $net)) |
+        . as $n |
+        select(any($nets[]; .name == $n and (.containers // {} | has($id))) | not) |
+        "\($name) on \($n)"'
+}
+
+load_snapshot() {
+    local attempt out rc
+    for ((attempt = 1; attempt <= SNAPSHOT_ATTEMPTS; attempt++)); do
+        (( attempt > 1 )) && sleep 0.5
+        # Capture via $() (not `< <(...)`) so a podman failure isn't mistaken
+        # for "no networks".
+        rc=0
+        missing_containers=""
+        out=$(snapshot_pm network ls -q) || rc=$?
+        if (( rc == 0 )); then
+            networks=()
+            [[ -n "$out" ]] && mapfile -t networks <<<"$out"
+            if [[ ${#networks[@]} -eq 0 ]]; then
+                inspect_json='[]'
+                return 0
+            fi
+            inspect_json=$(snapshot_pm network inspect -- "${networks[@]}") || rc=$?
+        fi
+        if (( rc == 0 )); then
+            check_schema
+            out=$(snapshot_pm ps --no-trunc --format '{{.ID}}|{{.Names}}|{{.Networks}}') || rc=$?
+        fi
+        # Timed out: podman is wedged, so retrying only triples the wait.
+        if (( rc == 124 || rc == 137 )); then
+            die "podman did not answer within ${PODMAN_TIMEOUT}s (PODMAN_IP_INSPECTOR_TIMEOUT)"
+        fi
+        (( rc == 0 )) || continue
+        missing_containers=$(find_missing_containers "$out") \
+            || die "could not compare 'podman ps' with the network data"
+        [[ -z "$missing_containers" ]] && return 0
+    done
+    # Consistent answers, but containers are still missing: report what there
+    # is and let the caller flag it.
+    [[ -n "$missing_containers" ]]
+}
+
+missing_containers=""
 if ! load_snapshot; then
-    echo "ERROR: failed to query podman networks after $SNAPSHOT_ATTEMPTS attempts (see podman error above)" >&2
-    exit "$EXIT_ERROR"
-fi
-if ! jq -e 'type == "array" and all(.[]; type == "object" and has("name"))' \
-        >/dev/null 2>&1 <<<"$inspect_json"; then
-    echo "ERROR: 'podman network inspect' returned unexpected output (expected a JSON array of networks)" >&2
-    exit "$EXIT_ERROR"
+    die "failed to query podman after $SNAPSHOT_ATTEMPTS attempts (see podman error above)"
 fi
 if [[ ${#networks[@]} -eq 0 ]]; then
     [[ -n "$network_filter" || -n "$container_filter" ]] && no_match "No podman networks found."
@@ -217,7 +297,7 @@ if [[ ${#networks[@]} -eq 0 ]]; then
     exit 0
 fi
 if [[ -n "$network_filter" ]] && \
-   ! jq -e --arg net "$network_filter" 'any(.[]; .name == $net)' >/dev/null <<<"$inspect_json"; then
+   ! printf '%s\n' "$inspect_json" | jq -e --arg net "$network_filter" 'any(.[]; .name == $net)' >/dev/null; then
     no_match "ERROR: network '$network_filter' not found."
 fi
 
@@ -241,6 +321,12 @@ JQ_HELPERS='
 
   # Subnet CIDR strings, skipping malformed entries with no .subnet.
   def subnet_list: [.subnets // [] | .[] | .subnet // empty];
+
+  # Printable forms; "-" when podman manages no subnet (e.g. macvlan with
+  # DHCP), because `column` may merge empty cells and shift the row.
+  def subnets_text: subnet_list | if length == 0 then "-" else join(", ") end;
+  def gateways_text: [.subnets // [] | .[] | .gateway // "-"]
+    | if length == 0 then "-" else join(", ") end;
 '
 
 # ---------- Function: build the table header ----------
@@ -285,8 +371,8 @@ print_table() {
           (.driver // "unknown") as $driver |
           (.dns_enabled // false) as $dns |
           (.internal // false) as $internal |
-          (subnet_list | join(", ")) as $subs |
-          (.subnets // [] | map(.gateway // "-") | join(", ")) as $gws |
+          subnets_text as $subs |
+          gateways_text as $gws |
           if (.containers // {} | length) > 0 then
             .containers | to_entries[] |
             .value as $c |
@@ -339,8 +425,8 @@ print_tree() {
       (.driver // "unknown") as $driver |
       (.dns_enabled // false) as $dns |
       (.internal // false) as $internal |
-      (subnet_list | join(", ")) as $subs |
-      (.subnets // [] | map(.gateway // "-") | join(", ")) as $gws |
+      subnets_text as $subs |
+      gateways_text as $gws |
       ([.containers[]? | select($cont == "" or (.name // "") == $cont)] | length) as $match_count |
       if ($cont != "" and $match_count == 0) then empty else
         ("📡  \($net_name) (\($subs))"
@@ -368,10 +454,8 @@ print_tree() {
 
 # ---------- Function: compute IPv4 usage summary ----------
 print_usage_summary() {
-    echo
-    echo "IPv4 Usage Summary (used / assignable):"
-    echo "---------------------------------------"
-    echo "$inspect_json" | jq -r --arg net "$network_filter" --arg cont "$container_filter" "$JQ_HELPERS"'
+    local lines
+    lines=$(echo "$inspect_json" | jq -r --arg net "$network_filter" --arg cont "$container_filter" "$JQ_HELPERS"'
       def pow2($exp):
         reduce range(0; $exp) as $i (1; . * 2);
 
@@ -419,12 +503,17 @@ print_usage_summary() {
           end
         end
       end
-    ' | sort
+    ' | sort) || return 1
+    echo
+    echo "IPv4 Usage Summary (used / assignable):"
+    echo "---------------------------------------"
+    echo "$lines"
     echo
 }
 
 # ---------- Function: check duplicate subnets ----------
 check_duplicate_subnets() {
+    local duplicates
     duplicates=$(echo "$inspect_json" | jq -r '
       .[] |
       .name as $net |
@@ -444,7 +533,7 @@ check_duplicate_subnets() {
           }
         }
       }
-    ')
+    ') || return 1
 
     if [[ -n "$duplicates" ]]; then
         echo
@@ -460,49 +549,80 @@ check_duplicate_subnets() {
 # `podman network inspect` only reports *running* containers attached to a
 # podman network, so a container that is stopped, mid-restart, or using
 # pasta/slirp4netns/host networking is absent even though it exists.
-# Prints a one-line hint to stderr; never fails.
+# Prints a one-line hint to stderr. Exits with an error if podman cannot answer.
 explain_container_miss() {
-    local info
+    local info rc=0
     [[ -z "$container_filter" ]] && return 0
-    if ! podman container exists "$container_filter" 2>/dev/null; then
+    pm container exists "$container_filter" 2>/dev/null || rc=$?
+    if (( rc == 1 )); then
         echo "Hint: no container named '$container_filter' exists." >&2
         return 0
+    elif (( rc != 0 )); then
+        die "could not check whether container '$container_filter' exists (podman exited $rc)"
     fi
-    info=$(podman container inspect --format '{{.State.Status}} {{.HostConfig.NetworkMode}}' \
+    info=$(pm container inspect --format '{{.State.Status}} {{.HostConfig.NetworkMode}}' \
         "$container_filter" 2>/dev/null) || info="unknown unknown"
     echo "Hint: container '$container_filter' exists (state: ${info%% *}, network mode: ${info#* })" \
          "but is not a running container on a matching podman network." >&2
 }
 
+# Exit when the snapshot lacked running containers, naming them on stderr.
+exit_if_incomplete() {
+    [[ -z "$missing_containers" ]] && return 0
+    echo "WARNING: incomplete - running, but missing from podman's network data (restarting?):" >&2
+    printf '%s\n' "$missing_containers" | sed 's/^/   - /' >&2
+    echo "Re-run to get a complete listing." >&2
+    exit "$EXIT_INCOMPLETE"
+}
+
+# Colorize $1; a perl failure costs the colors, never the data.
+colorize() {
+    local colored
+    if colored=$(printf '%s\n' "$1" | colorize_output); then
+        printf '%s\n' "$colored"
+    else
+        echo "WARNING: colorizing failed, showing plain output." >&2
+        printf '%s\n' "$1"
+    fi
+}
+
 # ---------- Main output ----------
+# Every section is built before anything is printed, so a failure produces an
+# error instead of half a report.
+readonly RENDER_ERROR="could not process podman's network data (see error above)"
+report=""
 if [[ "$tree_mode" == true ]]; then
-    tree_output=$(print_tree)
+    tree_output=$(print_tree) || die "$RENDER_ERROR"
     if [[ -z "$tree_output" ]]; then
+        exit_if_incomplete
         explain_container_miss
         no_match "No matching entries found."
     fi
     if [[ -n "$network_filter" || -n "$container_filter" ]]; then
-        echo "Filter(s) applied: network='$network_filter', container='$container_filter'"
-        echo
+        report+="Filter(s) applied: network='$network_filter', container='$container_filter'"$'\n\n'
     fi
-    echo "$tree_output" | colorize_output
+    report+=$(colorize "$tree_output")$'\n'
 else
-    table_output=$(print_table)
+    table_output=$(print_table) || die "$RENDER_ERROR"
     line_count=$(echo "$table_output" | wc -l)
     if [[ $line_count -le 2 ]]; then
+        exit_if_incomplete
         explain_container_miss
         no_match "No matching entries found."
     fi
-    echo "$table_output" | colorize_output
     # Count container rows only, not empty-network placeholder rows
-    data_lines=$(tail -n +3 <<<"$table_output" | grep -vc '(No containers attached)' || true)
-    total_networks=${#networks[@]}
-    echo
-    echo "Displayed: $data_lines container entries (from $total_networks total networks)"
+    data_lines=$(echo "$table_output" | tail -n +3 | grep -vc '(No containers attached)' || true)
+    report+=$(colorize "$table_output")$'\n\n'
+    report+="Displayed: $data_lines container entries (from ${#networks[@]} total networks)"$'\n'
 fi
 
 if [[ "$usage_mode" == true ]]; then
-    print_usage_summary | colorize_output
+    usage_output=$(print_usage_summary) || die "$RENDER_ERROR"
+    report+=$(colorize "$usage_output")$'\n\n'
 fi
 
-check_duplicate_subnets
+duplicate_output=$(check_duplicate_subnets) || die "$RENDER_ERROR"
+[[ -n "$duplicate_output" ]] && report+="$duplicate_output"$'\n'
+
+printf '%s' "$report" || die "could not write the report to standard output"
+exit_if_incomplete
