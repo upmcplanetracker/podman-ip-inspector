@@ -23,6 +23,27 @@ jobs:
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck jq bsdextrautils perl
       - name: ShellCheck
-        run: shellcheck -S warning podman-ip-inspector tests/run-tests.sh
+        run: shellcheck -S warning podman-ip-inspector tests/run-tests.sh tests/real-podman.sh
       - name: Tests
         run: bash tests/run-tests.sh
+
+  real-podman:
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/podman/stable:${{ matrix.podman }}
+      options: --privileged # Podman in a container
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        podman: [v5, v6] # newest release of each major version
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: dnf install -y --setopt=install_weak_deps=False jq util-linux perl-interpreter
+      - name: Rootful
+        run: bash tests/real-podman.sh
+      - name: Rootless
+        run: runuser -l podman -c "bash '$PWD/tests/real-podman.sh'"
